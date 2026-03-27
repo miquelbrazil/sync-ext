@@ -56,7 +56,7 @@
 set -euo pipefail
 
 # ── Version ────────────────────────────────────────────────────────
-VERSION="v0.2.2"
+VERSION="v0.2.3"
 AUTHOR="Miquel Brazil"
 
 version() {
@@ -471,16 +471,16 @@ for dir in "$SRC"/*/; do
             # Only evaluate deletion after a successful sync
             if should_delete "$dir"; then
                 rm -rf "$dir"
-                echo "        ✓ Deleted source: $name"
+                echo "        ✓ Deleted source: $name (${secs}s)"
                 log INFO delete "dir=$dir reason=\"$DELETE_REASON\" action=deleted"
                 ((deleted++))
             else
-                echo "        ✓ Synced, source kept"
+                echo "        ✓ Synced, source kept (${secs}s)"
                 log INFO kept "dir=$dir reason=\"$DELETE_REASON\" action=kept"
             fi
         else
             log ERROR sync "end dir=$name duration=${secs}s status=FAILED (rsync exit $rsync_rc)"
-            echo "        ✗ rsync FAILED for $name (exit $rsync_rc) — source preserved"
+            echo "        ✗ rsync FAILED for $name (exit $rsync_rc, ${secs}s) — source preserved"
             log WARN delete "dir=$dir action=skipped reason=\"rsync failed — refusing to delete\""
             ((failed++))
         fi
