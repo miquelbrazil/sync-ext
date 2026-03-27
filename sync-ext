@@ -56,7 +56,7 @@
 set -euo pipefail
 
 # ── Version ────────────────────────────────────────────────────────
-VERSION="v0.2.3"
+VERSION="v0.2.4"
 AUTHOR="Miquel Brazil"
 
 version() {
@@ -159,11 +159,11 @@ Options:
   --help, -h                 Show this help message and exit.
 
 Examples:
-  sync-ext ~/Movies/ctbrec "/Volumes/G-RAID PROJECT 2/ctbrec"
-  sync-ext ~/Movies/ctbrec "/Volumes/Backup/ctbrec" --ext mp4
-  sync-ext ~/Movies/ctbrec "/Volumes/Backup/ctbrec" -M copy
-  sync-ext ~/Movies/ctbrec "/Volumes/Backup/ctbrec" --dry-run --delete-dir always -v
-  sync-ext ~/Movies/ctbrec "/Volumes/Backup/ctbrec" -X mp4 -M copy -D ext
+  sync-ext ~/Media/recordings "/Volumes/ExternalDrive/recordings"
+  sync-ext ~/Media/recordings "/Volumes/Backup/recordings" --ext mp4
+  sync-ext ~/Media/recordings "/Volumes/Backup/recordings" -M copy
+  sync-ext ~/Media/recordings "/Volumes/Backup/recordings" --dry-run --delete-dir always -v
+  sync-ext ~/Media/recordings "/Volumes/Backup/recordings" -X mp4 -M copy -D ext
 EOF
     exit 0
 }
@@ -381,6 +381,40 @@ should_delete() {
     esac
 }
 
+# ── Helper: predict deletion after a simulated sync (dry-run only) ──
+# In move mode, rsync --remove-source-files would remove all transferred files.
+# Since rsync syncs the entire directory (not just .<EXT> files), we simulate
+# the post-transfer state by assuming all current files would be gone.
+# Sets DELETE_REASON as a side-effect for logging.
+would_delete_after_sync() {
+    local dir="$1"
+
+    # In copy mode, nothing is removed from source
+    if [[ "$TRANSFER_MODE" == "copy" ]]; then
+        DELETE_REASON="mode is 'copy' — source preserved"
+        return 1
+    fi
+
+    case "$DELETE_POLICY" in
+        always)
+            DELETE_REASON="policy is 'always'"
+            return 0
+            ;;
+        empty)
+            # In move mode, rsync transfers all files in the directory.
+            # After transfer, the directory would be empty.
+            DELETE_REASON="directory would be empty after sync"
+            return 0
+            ;;
+        ext)
+            # In move mode, rsync transfers all files — including all .<EXT> files.
+            # After transfer, no top-level .<EXT> files would remain.
+            DELETE_REASON="no top-level .$EXT files would remain after sync"
+            return 0
+            ;;
+    esac
+}
+
 # ── Helper: check if a directory has qualifying files ──────────────
 # Returns 0 (true) if at least one top-level .<EXT> file exists.
 # Sets EXT_COUNT as a side-effect for display purposes.
@@ -439,8 +473,10 @@ for dir in "$SRC"/*/; do
         flush_rsync_log
         log INFO sync "end dir=$name (dry-run)"
 
-        # Show what deletion policy would do after sync
-        if should_delete "$dir"; then
+        # Simulate post-sync deletion decision.
+        # In move mode, rsync would remove transferred files, so we need to
+        # predict the post-transfer state rather than checking the current state.
+        if would_delete_after_sync "$dir"; then
             echo "        → Would delete source: $name ($DELETE_REASON)"
             log INFO dry-run "dir=$dir reason=\"$DELETE_REASON\" action=would_delete"
         else
