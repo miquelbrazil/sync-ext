@@ -11,6 +11,7 @@
 # synced — not just the matching files.  Hidden subdirectories are skipped.
 #
 # After syncing, source subdirectories may be removed based on a deletion policy.
+# The source root directory itself is never removed — only its subdirectories.
 # Directories are never deleted after a failed rsync.
 #
 # Produces a structured log at ~/Library/Logs/sync-ext.log that can be
@@ -55,7 +56,7 @@
 set -euo pipefail
 
 # ── Version ────────────────────────────────────────────────────────
-VERSION="v0.2.0"
+VERSION="v0.2.1"
 AUTHOR="Miquel Brazil"
 
 version() {
@@ -477,29 +478,11 @@ for dir in "$SRC"/*/; do
     fi
 done
 
-# ── Clean up the top-level source folder if empty ──────────────────
+# ── Summary ────────────────────────────────────────────────────────
 echo "────────────────────────────────────────────────"
 echo "Synced: $synced   Deleted: $deleted   Skipped: $skipped   Failed: $failed"
 
-if [[ "$DRY_RUN" == false ]]; then
-    if find "$SRC" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null | grep -q .; then
-        if [[ "$TRANSFER_MODE" == "copy" ]]; then
-            echo "ℹ Source preserved (mode: copy)"
-            log INFO session "Source root preserved — mode is 'copy'"
-        else
-            remaining=$(find "$SRC" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
-            echo "⚠ $remaining subdirectory(ies) remain in $SRC"
-            log INFO session "$remaining subdirectory(ies) remain in $SRC — not removed"
-        fi
-    elif [[ "$TRANSFER_MODE" == "move" ]]; then
-        rmdir "$SRC"
-        echo "✓ Removed empty source root: $SRC"
-        log INFO session "Removed empty source root: $SRC"
-    else
-        echo "ℹ Source preserved (mode: copy)"
-        log INFO session "Source root preserved — mode is 'copy'"
-    fi
-else
+if [[ "$DRY_RUN" == true ]]; then
     echo ""
     echo "── DRY RUN complete. Nothing was moved or deleted. ──"
     echo "   Remove --dry-run to perform the actual transfer."
