@@ -1,0 +1,427 @@
+#!/usr/bin/env bash
+#
+# sync-ext
+# Version: see VERSION variable below
+# Author:  see AUTHOR variable below
+#
+# Syncs files from source subdirectories to matching subdirectories on a
+# destination path using rsync (preserving timestamps, permissions, etc.),
+# then conditionally removes source subdirectories based on a deletion policy.
+#
+# Produces a structured log at ~/Library/Logs/sync-ext.log that can be
+# opened or streamed live in macOS Console.app.
+#
+# Per-file transfer entries (source, destination, size) are written by rsync's
+# native --log-file, so the entire directory is synced in a single pass with
+# no per-file process overhead.  Directory-level timing, decisions (delete,
+# keep, skip), and session bookends are appended by the script itself.
+#
+# Usage:
+#   sync-ext <src> <dst> [options]
+#
+# Options:
+#   --ext, -X <ext>          File extension to target (without dot). Default: ts
+#   --mode, -M <mode>        Transfer mode: move (default) or copy.
+#                               move — transfer files and remove originals
+#                               copy — transfer files and keep originals
+#   --dry-run                Show what would happen without moving or deleting anything.
+#   --delete-dir, -D <policy> When to delete a source subdirectory after syncing:
+#                               always — delete regardless of remaining files
+#                               empty  — delete only if no files remain at all (default)
+#                               ext    — delete only if no .<ext> files remain
+#   --log <path>             Custom log file path. Default: ~/Library/Logs/sync-ext.log
+#   --verbose, -v            Print log entries to the terminal as well as the log file.
+#   --version, -V            Show version and author information.
+#   --help, -h               Show this help message and exit.
+#
+# Examples:
+#   sync-ext ~/Media/recordings "/Volumes/ExternalDrive/recordings"
+#   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" --ext mp4
+#   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" -M copy
+#   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" --dry-run --delete-dir always -v
+#   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" -X mp4 -M copy -D ext
+
+set -euo pipefail
+
+# ── Version ────────────────────────────────────────────────────────
+VERSION="v0.1.0"
+AUTHOR="Miquel Brazil"
+
+version() {
+    cat <<EOF
+sync-ext $VERSION
+Author: $AUTHOR
+EOF
+    exit 0
+}
+
+# ── Defaults ───────────────────────────────────────────────────────
+EXT="ts"
+DRY_RUN=false
+DELETE_POLICY="empty"
+TRANSFER_MODE="move"
+VERBOSE=false
+LOG_FILE="$HOME/Library/Logs/sync-ext.log"
+
+# ── Logging ────────────────────────────────────────────────────────
+# Writes ISO 8601 timestamped, tab-delimited entries to the log file.
+# Fields: timestamp \t level \t [category] \t message
+# Compatible with macOS Console.app (plain-text .log in ~/Library/Logs).
+# When --verbose is set, each entry is also printed to stdout.
+log() {
+    local level="$1" category="$2"
+    shift 2
+    local message="$*"
+    local ts
+    ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    local line
+    line="$(printf '%s\t%s\t[%s]\t%s' "$ts" "$level" "$category" "$message")"
+    printf '%s\n' "$line" >> "$LOG_FILE"
+    if [[ "$VERBOSE" == true ]]; then
+        printf '%s\n' "$line"
+    fi
+}
+
+# Returns current time in epoch seconds (with nanoseconds where available)
+timer_now() {
+    # BSD date (macOS) doesn't support %N; fall back to whole seconds
+    local t
+    t="$(date +%s.%N 2>/dev/null)"
+    if [[ "$t" == *".%N"* || "$t" == *"N"* ]]; then
+        date +%s
+    else
+        echo "$t"
+    fi
+}
+
+elapsed_since() {
+    local start="$1"
+    local end
+    end="$(timer_now)"
+    printf '%.1f' "$(echo "$end - $start" | bc)"
+}
+
+# ── Argument parsing ───────────────────────────────────────────────
+usage() {
+    cat <<'EOF'
+sync-ext — batch-sync files by extension using rsync
+
+Syncs files from source subdirectories to matching subdirectories on a
+destination path using rsync (archive mode, preserving timestamps and
+permissions), then conditionally removes source subdirectories based on
+a deletion policy.
+
+All operations are logged to ~/Library/Logs/sync-ext.log (viewable in
+macOS Console.app).  Per-file transfer entries are written by rsync's
+native --log-file; directory-level decisions and session timing are
+appended by the script.
+
+Usage:
+  sync-ext <src> <dst> [options]
+
+Arguments:
+  <src>                     Source directory containing subdirectories to sync.
+  <dst>                     Destination directory to sync into.
+
+Options:
+  --ext, -X <ext>            File extension to target (without dot). Default: ts
+  --mode, -M <mode>          Transfer mode. Default: move
+                                move — transfer files and remove originals
+                                copy — transfer files and keep originals
+  --dry-run                  Show what would happen without moving or deleting anything.
+  --delete-dir, -D <policy>  When to delete a source subdirectory after syncing. Default: empty
+                                always — delete regardless of remaining files
+                                empty  — delete only if no files remain at all
+                                ext    — delete only if no .<ext> files remain
+                             Note: --delete-dir is ignored in copy mode (source is always preserved).
+  --log <path>               Custom log file path. Default: ~/Library/Logs/sync-ext.log
+  --verbose, -v              Print all log entries (including per-file transfers) to the
+                             terminal in addition to the log file.
+  --version, -V              Show version and author information.
+  --help, -h                 Show this help message and exit.
+
+Examples:
+  sync-ext ~/Movies/ctbrec "/Volumes/G-RAID PROJECT 2/ctbrec"
+  sync-ext ~/Movies/ctbrec "/Volumes/Backup/ctbrec" --ext mp4
+  sync-ext ~/Movies/ctbrec "/Volumes/Backup/ctbrec" -M copy
+  sync-ext ~/Movies/ctbrec "/Volumes/Backup/ctbrec" --dry-run --delete-dir always -v
+  sync-ext ~/Movies/ctbrec "/Volumes/Backup/ctbrec" -X mp4 -M copy -D ext
+EOF
+    exit 0
+}
+
+POSITIONAL=()
+DELETE_POLICY_SET=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --ext|-X)
+            EXT="${2:?--ext requires a value}"
+            shift 2
+            ;;
+        --mode|-M)
+            TRANSFER_MODE="${2:?--mode requires a value (move|copy)}"
+            if [[ "$TRANSFER_MODE" != "move" && "$TRANSFER_MODE" != "copy" ]]; then
+                echo "ERROR: --mode must be one of: move, copy"
+                exit 1
+            fi
+            shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=true
+            shift
+            ;;
+        --delete-dir|-D)
+            DELETE_POLICY="${2:?--delete-dir requires a value (always|empty|ext)}"
+            if [[ "$DELETE_POLICY" != "always" && "$DELETE_POLICY" != "empty" && "$DELETE_POLICY" != "ext" ]]; then
+                echo "ERROR: --delete-dir must be one of: always, empty, ext"
+                exit 1
+            fi
+            DELETE_POLICY_SET=true
+            shift 2
+            ;;
+        --log)
+            LOG_FILE="${2:?--log requires a path}"
+            shift 2
+            ;;
+        --verbose|-v)
+            VERBOSE=true
+            shift
+            ;;
+        --version|-V)
+            version
+            ;;
+        -h|--help)
+            usage
+            ;;
+        -*)
+            echo "ERROR: Unknown option: $1"
+            echo "Run 'sync-ext --help' for usage information."
+            exit 1
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ ${#POSITIONAL[@]} -ne 2 ]]; then
+    echo "ERROR: src and dst are required."
+    echo ""
+    echo "Run 'sync-ext --help' for usage information."
+    exit 1
+fi
+
+SRC="${POSITIONAL[0]}"
+DST="${POSITIONAL[1]}"
+
+# ── Flag conflict check ───────────────────────────────────────────
+if [[ "$TRANSFER_MODE" == "copy" && "$DELETE_POLICY_SET" == true ]]; then
+    echo "WARNING: --delete-dir is ignored in copy mode (source directories are always preserved)."
+fi
+
+# ── Ensure log directory exists ────────────────────────────────────
+mkdir -p "$(dirname "$LOG_FILE")"
+
+# ── Pre-flight checks ─────────────────────────────────────────────
+if [[ ! -d "$SRC" ]]; then
+    echo "ERROR: Source directory does not exist: $SRC"
+    log ERROR session "Source directory does not exist: $SRC"
+    exit 1
+fi
+
+if [[ ! -d "$DST" ]]; then
+    echo "ERROR: Destination directory does not exist: $DST"
+    log ERROR session "Destination directory does not exist: $DST"
+    exit 1
+fi
+
+# ── Banner ─────────────────────────────────────────────────────────
+echo "Source:        $SRC"
+echo "Destination:   $DST"
+echo "Extension:     .$EXT"
+echo "Mode:          $TRANSFER_MODE"
+if [[ "$TRANSFER_MODE" == "move" ]]; then
+    echo "Delete policy: $DELETE_POLICY"
+else
+    echo "Delete policy: (ignored — copy mode)"
+fi
+echo "Dry run:       $DRY_RUN"
+echo "Verbose:       $VERBOSE"
+echo "Log file:      $LOG_FILE"
+echo "────────────────────────────────────────────────"
+
+log INFO session "===== sync-ext session started ====="
+log INFO session "src=$SRC dst=$DST ext=$EXT mode=$TRANSFER_MODE delete_policy=$DELETE_POLICY dry_run=$DRY_RUN verbose=$VERBOSE"
+
+# ── rsync log format ──────────────────────────────────────────────
+# Written to a per-directory temp file, then appended to the main log
+# (and echoed to stdout when verbose).
+#   %t  timestamp        %o  operation (send)
+#   %f  filename         %l  file length (bytes)
+RSYNC_LOG_FORMAT="%t\tINFO\t[transfer]\top=%o file=%f size=%l"
+
+# ── Temp file for rsync per-file log entries ───────────────────────
+RSYNC_TMP_LOG="$(mktemp "${TMPDIR:-/tmp}/sync-ext-rsync.XXXXXX")"
+trap 'rm -f "$RSYNC_TMP_LOG"' EXIT
+
+# ── Helper: flush rsync's temp log into the main log ───────────────
+# Appends to the main log file.  If verbose, also prints to stdout.
+flush_rsync_log() {
+    if [[ -s "$RSYNC_TMP_LOG" ]]; then
+        cat "$RSYNC_TMP_LOG" >> "$LOG_FILE"
+        if [[ "$VERBOSE" == true ]]; then
+            cat "$RSYNC_TMP_LOG"
+        fi
+        : > "$RSYNC_TMP_LOG"
+    fi
+}
+
+# ── Build rsync flags ─────────────────────────────────────────────
+RSYNC_FLAGS=(-ah --progress)
+if [[ "$TRANSFER_MODE" == "move" ]]; then
+    RSYNC_FLAGS+=(--remove-source-files)
+fi
+
+# ── Helper: decide whether to delete a source subdirectory ─────────
+# Sets DELETE_REASON as a side-effect for logging.
+DELETE_REASON=""
+
+should_delete() {
+    local dir="$1"
+
+    # In copy mode, never delete source directories
+    if [[ "$TRANSFER_MODE" == "copy" ]]; then
+        DELETE_REASON="mode is 'copy' — source preserved"
+        return 1
+    fi
+
+    case "$DELETE_POLICY" in
+        always)
+            DELETE_REASON="policy is 'always'"
+            return 0
+            ;;
+        empty)
+            local count
+            count=$(find "$dir" -type f | wc -l | tr -d ' ')
+            if [[ "$count" -eq 0 ]]; then
+                DELETE_REASON="directory is empty"
+                return 0
+            else
+                DELETE_REASON="$count file(s) still present (policy: empty)"
+                return 1
+            fi
+            ;;
+        ext)
+            local count
+            count=$(find "$dir" -maxdepth 1 -name "*.${EXT}" -type f | wc -l | tr -d ' ')
+            if [[ "$count" -eq 0 ]]; then
+                DELETE_REASON="no .$EXT files remain"
+                return 0
+            else
+                DELETE_REASON="$count .$EXT file(s) still present (policy: ext)"
+                return 1
+            fi
+            ;;
+    esac
+}
+
+# ── Process each subdirectory ──────────────────────────────────────
+synced=0
+deleted=0
+skipped=0
+
+for dir in "$SRC"/*/; do
+    [[ -d "$dir" ]] || continue
+
+    name="$(basename "$dir")"
+    ext_count=$(find "$dir" -maxdepth 1 -name "*.${EXT}" -type f | wc -l | tr -d ' ')
+
+    # If no target-extension files, just evaluate deletion policy
+    if [[ "$ext_count" -eq 0 ]]; then
+        if should_delete "$dir"; then
+            echo "[DEL]   $name — no .$EXT files, deleting source"
+            log INFO delete "dir=$dir reason=\"no .$EXT files; $DELETE_REASON\" action=deleted"
+            if [[ "$DRY_RUN" == false ]]; then
+                rm -rf "$dir"
+            fi
+            ((deleted++))
+        else
+            echo "[SKIP]  $name — no .$EXT files, kept"
+            log INFO skip "dir=$dir reason=\"no .$EXT files; $DELETE_REASON\" action=kept"
+            ((skipped++))
+        fi
+        continue
+    fi
+
+    # Sync entire subdirectory in one rsync pass
+    echo "[SYNC]  $name — $ext_count .$EXT file(s)"
+    ((synced++))
+
+    if [[ "$DRY_RUN" == true ]]; then
+        log INFO sync "begin dir=$name file_count=$ext_count ext=.$EXT mode=$TRANSFER_MODE"
+        : > "$RSYNC_TMP_LOG"
+        rsync -ah --dry-run \
+            --log-file="$RSYNC_TMP_LOG" --log-file-format="$RSYNC_LOG_FORMAT" \
+            "$dir" "$DST/$name/"
+        flush_rsync_log
+        log INFO sync "end dir=$name (dry-run)"
+    else
+        mkdir -p "$DST/$name"
+
+        t_start="$(timer_now)"
+        log INFO sync "begin dir=$name file_count=$ext_count ext=.$EXT mode=$TRANSFER_MODE"
+
+        # Single-pass rsync: per-file entries go to a temp file, then get
+        # flushed to the main log (and stdout if verbose).
+        : > "$RSYNC_TMP_LOG"
+        if rsync "${RSYNC_FLAGS[@]}" \
+            --log-file="$RSYNC_TMP_LOG" --log-file-format="$RSYNC_LOG_FORMAT" \
+            "$dir" "$DST/$name/"; then
+            flush_rsync_log
+            secs="$(elapsed_since "$t_start")"
+            log INFO sync "end dir=$name duration=${secs}s status=success"
+        else
+            flush_rsync_log
+            secs="$(elapsed_since "$t_start")"
+            log ERROR sync "end dir=$name duration=${secs}s status=FAILED (rsync exit $?)"
+            echo "        ✗ rsync FAILED for $name"
+        fi
+
+        # Evaluate deletion policy after sync
+        if should_delete "$dir"; then
+            rm -rf "$dir"
+            echo "        ✓ Deleted source: $name"
+            log INFO delete "dir=$dir reason=\"$DELETE_REASON\" action=deleted"
+            ((deleted++))
+        else
+            echo "        ✓ Synced, source kept"
+            log INFO kept "dir=$dir reason=\"$DELETE_REASON\" action=kept"
+        fi
+    fi
+done
+
+# ── Clean up the top-level source folder if empty ──────────────────
+echo "────────────────────────────────────────────────"
+echo "Synced: $synced   Deleted: $deleted   Skipped: $skipped"
+
+if [[ "$DRY_RUN" == false ]]; then
+    remaining=$(find "$SRC" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
+    if [[ "$remaining" -eq 0 && "$TRANSFER_MODE" == "move" ]]; then
+        rmdir "$SRC"
+        echo "✓ Removed empty source root: $SRC"
+        log INFO session "Removed empty source root: $SRC"
+    elif [[ "$TRANSFER_MODE" == "copy" ]]; then
+        echo "ℹ Source preserved (mode: copy)"
+        log INFO session "Source root preserved — mode is 'copy'"
+    else
+        echo "⚠ $remaining subdirectory(ies) remain in $SRC"
+        log INFO session "$remaining subdirectory(ies) remain in $SRC — not removed"
+    fi
+else
+    echo ""
+    echo "── DRY RUN complete. Nothing was moved or deleted. ──"
+    echo "   Remove --dry-run to perform the actual transfer."
+fi
+
+log INFO session "===== sync-ext session finished ===== synced=$synced deleted=$deleted skipped=$skipped"
