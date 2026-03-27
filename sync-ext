@@ -4,35 +4,46 @@
 # Version: see VERSION variable below
 # Author:  see AUTHOR variable below
 #
-# Syncs files from source subdirectories to matching subdirectories on a
-# destination path using rsync (preserving timestamps, permissions, etc.),
-# then conditionally removes source subdirectories based on a deletion policy.
+# Syncs qualifying subdirectories from a source tree to matching subdirectories
+# on a destination path using rsync (preserving timestamps, permissions, etc.).
+# A subdirectory qualifies if it contains at least one top-level file matching
+# the target extension.  When a subdirectory qualifies, its entire contents are
+# synced — not just the matching files.  Hidden subdirectories are skipped.
+#
+# After syncing, source subdirectories may be removed based on a deletion policy.
+# Directories are never deleted after a failed rsync.
 #
 # Produces a structured log at ~/Library/Logs/sync-ext.log that can be
 # opened or streamed live in macOS Console.app.
 #
-# Per-file transfer entries (source, destination, size) are written by rsync's
-# native --log-file, so the entire directory is synced in a single pass with
-# no per-file process overhead.  Directory-level timing, decisions (delete,
-# keep, skip), and session bookends are appended by the script itself.
+# Per-file transfer entries are written by rsync's native --log-file in a single
+# pass per directory.  Directory-level timing, decisions (delete, keep, skip),
+# and session bookends are appended by the script itself.
 #
 # Usage:
 #   sync-ext <src> <dst> [options]
 #
 # Options:
-#   --ext, -X <ext>          File extension to target (without dot). Default: ts
-#   --mode, -M <mode>        Transfer mode: move (default) or copy.
-#                               move — transfer files and remove originals
-#                               copy — transfer files and keep originals
-#   --dry-run                Show what would happen without moving or deleting anything.
+#   --ext, -X <ext>           File extension to target (without dot). Default: ts
+#   --mode, -M <mode>         Transfer mode: move (default) or copy.
+#                                move — transfer files and remove originals
+#                                copy — transfer files and keep originals
+#   --dry-run                 Show what would happen without moving or deleting anything.
 #   --delete-dir, -D <policy> When to delete a source subdirectory after syncing:
-#                               always — delete regardless of remaining files
-#                               empty  — delete only if no files remain at all (default)
-#                               ext    — delete only if no .<ext> files remain
-#   --log <path>             Custom log file path. Default: ~/Library/Logs/sync-ext.log
-#   --verbose, -v            Print log entries to the terminal as well as the log file.
-#   --version, -V            Show version and author information.
-#   --help, -h               Show this help message and exit.
+#                                always — delete regardless of remaining files
+#                                empty  — delete only if no files remain at all (default)
+#                                ext    — delete only if no top-level .<ext> files remain
+#   --log <path>              Custom log file path. Default: ~/Library/Logs/sync-ext.log
+#   --verbose, -v             Print log entries to the terminal as well as the log file.
+#                             Also enables rsync progress output (off by default).
+#   --version, -V             Show version and author information.
+#   --help, -h                Show this help message and exit.
+#
+# Notes:
+#   - Only immediate (non-hidden) subdirectories of <src> are processed.
+#   - Qualification checks top-level files only (not nested subdirectories).
+#   - Once qualified, the entire subdirectory tree is synced, not just .<ext> files.
+#   - Source directories are never deleted after a failed rsync transfer.
 #
 # Examples:
 #   sync-ext ~/Media/recordings "/Volumes/ExternalDrive/recordings"
@@ -44,7 +55,7 @@
 set -euo pipefail
 
 # ── Version ────────────────────────────────────────────────────────
-VERSION="v0.1.0"
+VERSION="v0.2.0"
 AUTHOR="Miquel Brazil"
 
 version() {
@@ -98,18 +109,23 @@ elapsed_since() {
     local start="$1"
     local end
     end="$(timer_now)"
-    printf '%.1f' "$(echo "$end - $start" | bc)"
+    # Use awk instead of bc to avoid a hidden dependency
+    awk "BEGIN { printf \"%.1f\", $end - $start }"
 }
 
 # ── Argument parsing ───────────────────────────────────────────────
 usage() {
     cat <<'EOF'
-sync-ext — batch-sync files by extension using rsync
+sync-ext — batch-sync subdirectories by file extension using rsync
 
-Syncs files from source subdirectories to matching subdirectories on a
-destination path using rsync (archive mode, preserving timestamps and
-permissions), then conditionally removes source subdirectories based on
-a deletion policy.
+Scans immediate subdirectories of <src> for top-level files matching the
+target extension.  When a subdirectory qualifies (contains at least one
+matching file), its entire contents are synced to <dst> using rsync in
+archive mode, preserving timestamps and permissions.  Hidden subdirectories
+are skipped.
+
+After syncing, source subdirectories may be removed based on a deletion
+policy.  Directories are never deleted after a failed rsync transfer.
 
 All operations are logged to ~/Library/Logs/sync-ext.log (viewable in
 macOS Console.app).  Per-file transfer entries are written by rsync's
@@ -120,8 +136,8 @@ Usage:
   sync-ext <src> <dst> [options]
 
 Arguments:
-  <src>                     Source directory containing subdirectories to sync.
-  <dst>                     Destination directory to sync into.
+  <src>                      Source directory containing subdirectories to sync.
+  <dst>                      Destination directory to sync into.
 
 Options:
   --ext, -X <ext>            File extension to target (without dot). Default: ts
@@ -132,11 +148,12 @@ Options:
   --delete-dir, -D <policy>  When to delete a source subdirectory after syncing. Default: empty
                                 always — delete regardless of remaining files
                                 empty  — delete only if no files remain at all
-                                ext    — delete only if no .<ext> files remain
+                                ext    — delete only if no top-level .<ext> files remain
                              Note: --delete-dir is ignored in copy mode (source is always preserved).
+                             Note: directories are never deleted after a failed rsync.
   --log <path>               Custom log file path. Default: ~/Library/Logs/sync-ext.log
   --verbose, -v              Print all log entries (including per-file transfers) to the
-                             terminal in addition to the log file.
+                             terminal in addition to the log file. Enables rsync progress.
   --version, -V              Show version and author information.
   --help, -h                 Show this help message and exit.
 
@@ -236,6 +253,37 @@ if [[ ! -d "$DST" ]]; then
     exit 1
 fi
 
+# ── Path safety: resolve canonical paths and check for overlap ─────
+# Uses cd + pwd -P to resolve symlinks portably (no reliance on realpath/readlink -f)
+resolve_path() {
+    (cd "$1" 2>/dev/null && pwd -P)
+}
+
+SRC_REAL="$(resolve_path "$SRC")"
+DST_REAL="$(resolve_path "$DST")"
+
+if [[ "$SRC_REAL" == "$DST_REAL" ]]; then
+    echo "ERROR: Source and destination resolve to the same directory: $SRC_REAL"
+    log ERROR session "Source and destination are identical: $SRC_REAL"
+    exit 1
+fi
+
+if [[ "$DST_REAL" == "$SRC_REAL"/* ]]; then
+    echo "ERROR: Destination is inside source directory."
+    echo "       src: $SRC_REAL"
+    echo "       dst: $DST_REAL"
+    log ERROR session "Destination is inside source: src=$SRC_REAL dst=$DST_REAL"
+    exit 1
+fi
+
+if [[ "$SRC_REAL" == "$DST_REAL"/* ]]; then
+    echo "ERROR: Source is inside destination directory."
+    echo "       src: $SRC_REAL"
+    echo "       dst: $DST_REAL"
+    log ERROR session "Source is inside destination: src=$SRC_REAL dst=$DST_REAL"
+    exit 1
+fi
+
 # ── Banner ─────────────────────────────────────────────────────────
 echo "Source:        $SRC"
 echo "Destination:   $DST"
@@ -278,7 +326,11 @@ flush_rsync_log() {
 }
 
 # ── Build rsync flags ─────────────────────────────────────────────
-RSYNC_FLAGS=(-ah --progress)
+# Progress output is only enabled in verbose mode to keep default runs quiet.
+RSYNC_FLAGS=(-ah)
+if [[ "$VERBOSE" == true ]]; then
+    RSYNC_FLAGS+=(--progress)
+fi
 if [[ "$TRANSFER_MODE" == "move" ]]; then
     RSYNC_FLAGS+=(--remove-source-files)
 fi
@@ -302,43 +354,62 @@ should_delete() {
             return 0
             ;;
         empty)
-            local count
-            count=$(find "$dir" -type f | wc -l | tr -d ' ')
-            if [[ "$count" -eq 0 ]]; then
-                DELETE_REASON="directory is empty"
-                return 0
-            else
+            # Quick existence check: if any file exists, don't delete
+            if find "$dir" -type f -print -quit 2>/dev/null | grep -q .; then
+                local count
+                count=$(find "$dir" -type f | wc -l | tr -d ' ')
                 DELETE_REASON="$count file(s) still present (policy: empty)"
                 return 1
+            else
+                DELETE_REASON="directory is empty"
+                return 0
             fi
             ;;
         ext)
-            local count
-            count=$(find "$dir" -maxdepth 1 -name "*.${EXT}" -type f | wc -l | tr -d ' ')
-            if [[ "$count" -eq 0 ]]; then
-                DELETE_REASON="no .$EXT files remain"
-                return 0
-            else
+            # Quick existence check for top-level extension files only
+            if find "$dir" -maxdepth 1 -name "*.${EXT}" -type f -print -quit 2>/dev/null | grep -q .; then
+                local count
+                count=$(find "$dir" -maxdepth 1 -name "*.${EXT}" -type f | wc -l | tr -d ' ')
                 DELETE_REASON="$count .$EXT file(s) still present (policy: ext)"
                 return 1
+            else
+                DELETE_REASON="no top-level .$EXT files remain"
+                return 0
             fi
             ;;
     esac
+}
+
+# ── Helper: check if a directory has qualifying files ──────────────
+# Returns 0 (true) if at least one top-level .<EXT> file exists.
+# Sets EXT_COUNT as a side-effect for display purposes.
+EXT_COUNT=0
+
+has_qualifying_files() {
+    local dir="$1"
+    # Quick boolean check first
+    if ! find "$dir" -maxdepth 1 -name "*.${EXT}" -type f -print -quit 2>/dev/null | grep -q .; then
+        EXT_COUNT=0
+        return 1
+    fi
+    # Only count when we know there's at least one match (for display)
+    EXT_COUNT=$(find "$dir" -maxdepth 1 -name "*.${EXT}" -type f | wc -l | tr -d ' ')
+    return 0
 }
 
 # ── Process each subdirectory ──────────────────────────────────────
 synced=0
 deleted=0
 skipped=0
+failed=0
 
 for dir in "$SRC"/*/; do
     [[ -d "$dir" ]] || continue
 
     name="$(basename "$dir")"
-    ext_count=$(find "$dir" -maxdepth 1 -name "*.${EXT}" -type f | wc -l | tr -d ' ')
 
     # If no target-extension files, just evaluate deletion policy
-    if [[ "$ext_count" -eq 0 ]]; then
+    if ! has_qualifying_files "$dir"; then
         if should_delete "$dir"; then
             echo "[DEL]   $name — no .$EXT files, deleting source"
             log INFO delete "dir=$dir reason=\"no .$EXT files; $DELETE_REASON\" action=deleted"
@@ -355,13 +426,13 @@ for dir in "$SRC"/*/; do
     fi
 
     # Sync entire subdirectory in one rsync pass
-    echo "[SYNC]  $name — $ext_count .$EXT file(s)"
+    echo "[SYNC]  $name — $EXT_COUNT .$EXT file(s)"
     ((synced++))
 
     if [[ "$DRY_RUN" == true ]]; then
-        log INFO sync "begin dir=$name file_count=$ext_count ext=.$EXT mode=$TRANSFER_MODE"
+        log INFO sync "begin dir=$name file_count=$EXT_COUNT ext=.$EXT mode=$TRANSFER_MODE"
         : > "$RSYNC_TMP_LOG"
-        rsync -ah --dry-run \
+        rsync "${RSYNC_FLAGS[@]}" --dry-run \
             --log-file="$RSYNC_TMP_LOG" --log-file-format="$RSYNC_LOG_FORMAT" \
             "$dir" "$DST/$name/"
         flush_rsync_log
@@ -370,53 +441,63 @@ for dir in "$SRC"/*/; do
         mkdir -p "$DST/$name"
 
         t_start="$(timer_now)"
-        log INFO sync "begin dir=$name file_count=$ext_count ext=.$EXT mode=$TRANSFER_MODE"
+        log INFO sync "begin dir=$name file_count=$EXT_COUNT ext=.$EXT mode=$TRANSFER_MODE"
 
         # Single-pass rsync: per-file entries go to a temp file, then get
         # flushed to the main log (and stdout if verbose).
+        # Capture exit code immediately to avoid it being overwritten.
         : > "$RSYNC_TMP_LOG"
-        if rsync "${RSYNC_FLAGS[@]}" \
+        rsync_rc=0
+        rsync "${RSYNC_FLAGS[@]}" \
             --log-file="$RSYNC_TMP_LOG" --log-file-format="$RSYNC_LOG_FORMAT" \
-            "$dir" "$DST/$name/"; then
-            flush_rsync_log
-            secs="$(elapsed_since "$t_start")"
-            log INFO sync "end dir=$name duration=${secs}s status=success"
-        else
-            flush_rsync_log
-            secs="$(elapsed_since "$t_start")"
-            log ERROR sync "end dir=$name duration=${secs}s status=FAILED (rsync exit $?)"
-            echo "        ✗ rsync FAILED for $name"
-        fi
+            "$dir" "$DST/$name/" || rsync_rc=$?
 
-        # Evaluate deletion policy after sync
-        if should_delete "$dir"; then
-            rm -rf "$dir"
-            echo "        ✓ Deleted source: $name"
-            log INFO delete "dir=$dir reason=\"$DELETE_REASON\" action=deleted"
-            ((deleted++))
+        flush_rsync_log
+        secs="$(elapsed_since "$t_start")"
+
+        if [[ "$rsync_rc" -eq 0 ]]; then
+            log INFO sync "end dir=$name duration=${secs}s status=success"
+
+            # Only evaluate deletion after a successful sync
+            if should_delete "$dir"; then
+                rm -rf "$dir"
+                echo "        ✓ Deleted source: $name"
+                log INFO delete "dir=$dir reason=\"$DELETE_REASON\" action=deleted"
+                ((deleted++))
+            else
+                echo "        ✓ Synced, source kept"
+                log INFO kept "dir=$dir reason=\"$DELETE_REASON\" action=kept"
+            fi
         else
-            echo "        ✓ Synced, source kept"
-            log INFO kept "dir=$dir reason=\"$DELETE_REASON\" action=kept"
+            log ERROR sync "end dir=$name duration=${secs}s status=FAILED (rsync exit $rsync_rc)"
+            echo "        ✗ rsync FAILED for $name (exit $rsync_rc) — source preserved"
+            log WARN delete "dir=$dir action=skipped reason=\"rsync failed — refusing to delete\""
+            ((failed++))
         fi
     fi
 done
 
 # ── Clean up the top-level source folder if empty ──────────────────
 echo "────────────────────────────────────────────────"
-echo "Synced: $synced   Deleted: $deleted   Skipped: $skipped"
+echo "Synced: $synced   Deleted: $deleted   Skipped: $skipped   Failed: $failed"
 
 if [[ "$DRY_RUN" == false ]]; then
-    remaining=$(find "$SRC" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
-    if [[ "$remaining" -eq 0 && "$TRANSFER_MODE" == "move" ]]; then
+    if find "$SRC" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null | grep -q .; then
+        if [[ "$TRANSFER_MODE" == "copy" ]]; then
+            echo "ℹ Source preserved (mode: copy)"
+            log INFO session "Source root preserved — mode is 'copy'"
+        else
+            remaining=$(find "$SRC" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
+            echo "⚠ $remaining subdirectory(ies) remain in $SRC"
+            log INFO session "$remaining subdirectory(ies) remain in $SRC — not removed"
+        fi
+    elif [[ "$TRANSFER_MODE" == "move" ]]; then
         rmdir "$SRC"
         echo "✓ Removed empty source root: $SRC"
         log INFO session "Removed empty source root: $SRC"
-    elif [[ "$TRANSFER_MODE" == "copy" ]]; then
+    else
         echo "ℹ Source preserved (mode: copy)"
         log INFO session "Source root preserved — mode is 'copy'"
-    else
-        echo "⚠ $remaining subdirectory(ies) remain in $SRC"
-        log INFO session "$remaining subdirectory(ies) remain in $SRC — not removed"
     fi
 else
     echo ""
@@ -424,4 +505,4 @@ else
     echo "   Remove --dry-run to perform the actual transfer."
 fi
 
-log INFO session "===== sync-ext session finished ===== synced=$synced deleted=$deleted skipped=$skipped"
+log INFO session "===== sync-ext session finished ===== synced=$synced deleted=$deleted skipped=$skipped failed=$failed"
