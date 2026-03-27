@@ -56,7 +56,7 @@
 set -euo pipefail
 
 # ── Version ────────────────────────────────────────────────────────
-VERSION="v0.2.1"
+VERSION="v0.2.2"
 AUTHOR="Miquel Brazil"
 
 version() {
@@ -438,6 +438,15 @@ for dir in "$SRC"/*/; do
             "$dir" "$DST/$name/"
         flush_rsync_log
         log INFO sync "end dir=$name (dry-run)"
+
+        # Show what deletion policy would do after sync
+        if should_delete "$dir"; then
+            echo "        → Would delete source: $name ($DELETE_REASON)"
+            log INFO dry-run "dir=$dir reason=\"$DELETE_REASON\" action=would_delete"
+        else
+            echo "        → Would keep source: $name ($DELETE_REASON)"
+            log INFO dry-run "dir=$dir reason=\"$DELETE_REASON\" action=would_keep"
+        fi
     else
         mkdir -p "$DST/$name"
 
