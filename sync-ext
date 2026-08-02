@@ -7,12 +7,19 @@
 # Syncs qualifying subdirectories from a source tree to matching subdirectories
 # on a destination path using rsync (preserving timestamps, permissions, etc.).
 # A subdirectory qualifies if it contains at least one top-level file matching
-# the target extension.  When a subdirectory qualifies, its entire contents are
+# any target extension.  When a subdirectory qualifies, its entire contents are
 # synced — not just the matching files.  Hidden subdirectories are skipped.
 #
 # After syncing, source subdirectories may be removed based on a deletion policy.
 # The source root directory itself is never removed — only its subdirectories.
 # Directories are never deleted after a failed rsync.
+#
+# Optionally (--root-files group), loose media files sitting directly in the
+# source root are grouped into per-performer destination folders.  The performer
+# name is parsed out of the filename with a configurable pattern; folders are
+# created on demand, or an existing folder is reused when it matches
+# case-insensitively.  Files whose performer cannot be parsed are left in place.
+# The root pass never deletes any directory, including the source root.
 #
 # Produces a structured log at ~/Library/Logs/sync-ext.log that can be
 # opened or streamed live in macOS Console.app.
@@ -25,7 +32,8 @@
 #   sync-ext <src> <dst> [options]
 #
 # Options:
-#   --ext, -X <ext>           File extension to target (without dot). Default: ts
+#   --ext, -X <list>          Comma-separated file extensions to target, without
+#                             dots (e.g. mp4,mkv,ts). Default: ts
 #   --mode, -M <mode>         Transfer mode: move (default) or copy.
 #                                move — transfer files and remove originals
 #                                copy — transfer files and keep originals
@@ -33,7 +41,15 @@
 #   --delete-dir, -D <policy> When to delete a source subdirectory after syncing:
 #                                always — delete regardless of remaining files
 #                                empty  — delete only if no files remain at all (default)
-#                                ext    — delete only if no top-level .<ext> files remain
+#                                ext    — delete only if no top-level target-extension files remain
+#   --root-files, -R <mode>   How to handle loose files in the source root:
+#                                skip  — ignore them entirely (default)
+#                                group — group them into per-performer folders
+#   --root-ext <list>         Extensions for the root pass only. Default: same as --ext
+#   --performer-pattern, -P <ere>
+#                             POSIX ERE used to parse the performer from a filename.
+#                             Capture group 1 is the performer.
+#                             Default: ^(.+)_[0-9]{8}_[0-9]{4}_
 #   --log <path>              Custom log file path. Default: ~/Library/Logs/sync-ext.log
 #   --verbose, -v             Print log entries to the terminal as well as the log file.
 #                             Also enables rsync progress output (off by default).
@@ -43,20 +59,21 @@
 # Notes:
 #   - Only immediate (non-hidden) subdirectories of <src> are processed.
 #   - Qualification checks top-level files only (not nested subdirectories).
-#   - Once qualified, the entire subdirectory tree is synced, not just .<ext> files.
+#   - Once qualified, the entire subdirectory tree is synced, not just target files.
 #   - Source directories are never deleted after a failed rsync transfer.
+#   - Root files are grouped, never deleted as a directory; unparseable ones stay put.
 #
 # Examples:
 #   sync-ext ~/Media/recordings "/Volumes/ExternalDrive/recordings"
-#   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" --ext mp4
+#   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" --ext mp4,mkv
 #   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" -M copy
 #   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" --dry-run --delete-dir always -v
-#   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" -X mp4 -M copy -D ext
+#   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" -X mp4 -R group --dry-run
 
 set -euo pipefail
 
 # ── Version ────────────────────────────────────────────────────────
-VERSION="v0.2.4"
+VERSION="v0.3.0"
 AUTHOR="Miquel Brazil"
 
 version() {
@@ -69,9 +86,12 @@ EOF
 
 # ── Defaults ───────────────────────────────────────────────────────
 EXT="ts"
+ROOT_EXT=""                                     # empty = inherit from --ext
 DRY_RUN=false
 DELETE_POLICY="empty"
 TRANSFER_MODE="move"
+ROOT_FILES="skip"                               # skip | group
+PERFORMER_PATTERN='^(.+)_[0-9]{8}_[0-9]{4}_'    # capture group 1 = performer
 VERBOSE=false
 LOG_FILE="$HOME/Library/Logs/sync-ext.log"
 
@@ -114,19 +134,92 @@ elapsed_since() {
     awk "BEGIN { printf \"%.1f\", $end - $start }"
 }
 
+# ── Extension list handling ────────────────────────────────────────
+# --ext and --root-ext accept a comma-separated list (e.g. "mp4,mkv").
+# Lists are normalized to a space-separated string, then compiled into a
+# find(1) predicate array:  \( -name '*.mp4' -o -name '*.mkv' \)
+NORMALIZED_EXT_LIST=""
+
+# Validates and normalizes a comma-separated extension list.
+# Sets NORMALIZED_EXT_LIST.  Exits on invalid input, so it must be called
+# directly — never inside $( ), where exit would only leave the subshell.
+normalize_ext_list() {
+    local raw="$1" flag="$2"
+    local out="" tok
+    local IFS=','
+
+    if [[ -z "$raw" ]]; then
+        echo "ERROR: $flag requires at least one extension."
+        exit 1
+    fi
+
+    # Disable pathname expansion around the split.  Splitting an unquoted "$raw"
+    # would otherwise glob it against the working directory, so "--ext '*'"
+    # would silently expand to local filenames instead of being rejected below.
+    set -f
+    for tok in $raw; do
+        tok="${tok#.}"          # tolerate "--ext .mp4"
+        if [[ -z "$tok" ]]; then
+            echo "ERROR: $flag contains an empty extension: $raw"
+            exit 1
+        fi
+        # Reject glob metacharacters — they would be interpolated into the
+        # find -name pattern and silently match far more than intended.
+        case "$tok" in
+            *[\*\?\[\]\\]*)
+                echo "ERROR: $flag extension may not contain glob characters (* ? [ ] \\): $tok"
+                exit 1
+                ;;
+        esac
+        out="${out:+$out }$tok"
+    done
+    set +f
+
+    NORMALIZED_EXT_LIST="$out"
+}
+
+# Compiles a normalized list into a find predicate array.
+# Usage: build_ext_predicate EXT_PRED "mp4 mkv"
+build_ext_predicate() {
+    local __out="$1" __list="$2"
+    local parts first e
+    parts=( '(' )
+    first=true
+    set -f
+    for e in $__list; do
+        if [[ "$first" == true ]]; then first=false; else parts+=( -o ); fi
+        parts+=( -name "*.${e}" )
+    done
+    set +f
+    parts+=( ')' )
+    eval "$__out=( \"\${parts[@]}\" )"
+}
+
+# Renders a normalized list for display: "mp4 mkv" -> ".mp4,.mkv"
+ext_display() {
+    local e out=""
+    set -f
+    for e in $1; do out="${out:+$out,}.$e"; done
+    set +f
+    printf '%s' "$out"
+}
+
 # ── Argument parsing ───────────────────────────────────────────────
 usage() {
     cat <<'EOF'
 sync-ext — batch-sync subdirectories by file extension using rsync
 
 Scans immediate subdirectories of <src> for top-level files matching the
-target extension.  When a subdirectory qualifies (contains at least one
+target extensions.  When a subdirectory qualifies (contains at least one
 matching file), its entire contents are synced to <dst> using rsync in
 archive mode, preserving timestamps and permissions.  Hidden subdirectories
 are skipped.
 
 After syncing, source subdirectories may be removed based on a deletion
 policy.  Directories are never deleted after a failed rsync transfer.
+
+With --root-files group, loose files sitting directly in <src> are also
+grouped into per-performer folders on the destination.  See below.
 
 All operations are logged to ~/Library/Logs/sync-ext.log (viewable in
 macOS Console.app).  Per-file transfer entries are written by rsync's
@@ -141,7 +234,8 @@ Arguments:
   <dst>                      Destination directory to sync into.
 
 Options:
-  --ext, -X <ext>            File extension to target (without dot). Default: ts
+  --ext, -X <list>           Comma-separated extensions to target, without dots. Default: ts
+                             Example: --ext mp4,mkv,ts
   --mode, -M <mode>          Transfer mode. Default: move
                                 move — transfer files and remove originals
                                 copy — transfer files and keep originals
@@ -149,31 +243,75 @@ Options:
   --delete-dir, -D <policy>  When to delete a source subdirectory after syncing. Default: empty
                                 always — delete regardless of remaining files
                                 empty  — delete only if no files remain at all
-                                ext    — delete only if no top-level .<ext> files remain
+                                ext    — delete only if no top-level target files remain
                              Note: --delete-dir is ignored in copy mode (source is always preserved).
                              Note: directories are never deleted after a failed rsync.
+                             Note: --delete-dir never applies to the root-file pass.
+  --root-files, -R <mode>    How to handle loose files in the source root. Default: skip
+                                skip  — ignore them entirely (current behavior)
+                                group — group them into per-performer folders
+  --root-ext <list>          Extensions for the root pass only. Default: same as --ext
+                             Has no effect unless --root-files group is set.
+  --performer-pattern, -P <ere>
+                             POSIX extended regular expression used to parse the
+                             performer name out of a filename.  Capture group 1 is
+                             the performer.  Default:
+                                ^(.+)_[0-9]{8}_[0-9]{4}_
   --log <path>               Custom log file path. Default: ~/Library/Logs/sync-ext.log
   --verbose, -v              Print all log entries (including per-file transfers) to the
                              terminal in addition to the log file. Enables rsync progress.
   --version, -V              Show version and author information.
   --help, -h                 Show this help message and exit.
 
+Grouping loose root files (--root-files group):
+
+  Files sitting directly in <src> are grouped by performer name into folders
+  on the destination, created on demand.  Given the default pattern and a file
+  named:
+
+      d_ryan2_14082024_0742_male_examplesite.mp4
+
+  the performer is  d_ryan2  and the file is synced to  <dst>/d_ryan2/.
+
+  The default pattern anchors on the LAST _DDMMYYYY_HHMM_ timestamp pair in the
+  filename and takes everything to its left.  Anchoring on the timestamp rather
+  than on underscore position is what makes performer names containing
+  underscores, digit runs, or leading digits parse correctly.
+
+  If a folder matching the performer already exists on the destination with
+  different capitalization, that existing folder is reused as-is.  Destination
+  folders are never renamed.
+
+  Files whose performer cannot be parsed are left in the source root, logged,
+  and reported in the summary.  The source root directory is never removed.
+
+  Duplicate handling: a file named "<base> (N).<ext>" is skipped when a
+  same-size "<base>.<ext>" already exists in the source root or in the target
+  destination folder.  If no such twin exists anywhere, the file is synced with
+  the " (N)" suffix stripped, and the rename is logged.
+
 Examples:
   sync-ext ~/Media/recordings "/Volumes/ExternalDrive/recordings"
-  sync-ext ~/Media/recordings "/Volumes/Backup/recordings" --ext mp4
+  sync-ext ~/Media/recordings "/Volumes/Backup/recordings" --ext mp4,mkv
   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" -M copy
   sync-ext ~/Media/recordings "/Volumes/Backup/recordings" --dry-run --delete-dir always -v
-  sync-ext ~/Media/recordings "/Volumes/Backup/recordings" -X mp4 -M copy -D ext
+  sync-ext ~/Media/recordings "/Volumes/Backup/recordings" -X mp4 -R group --dry-run
 EOF
     exit 0
 }
 
 POSITIONAL=()
 DELETE_POLICY_SET=false
+ROOT_EXT_SET=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --ext|-X)
             EXT="${2:?--ext requires a value}"
+            shift 2
+            ;;
+        --root-ext)
+            ROOT_EXT="${2:?--root-ext requires a value}"
+            ROOT_EXT_SET=true
             shift 2
             ;;
         --mode|-M)
@@ -195,6 +333,18 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             DELETE_POLICY_SET=true
+            shift 2
+            ;;
+        --root-files|-R)
+            ROOT_FILES="${2:?--root-files requires a value (skip|group)}"
+            if [[ "$ROOT_FILES" != "skip" && "$ROOT_FILES" != "group" ]]; then
+                echo "ERROR: --root-files must be one of: skip, group"
+                exit 1
+            fi
+            shift 2
+            ;;
+        --performer-pattern|-P)
+            PERFORMER_PATTERN="${2:?--performer-pattern requires a value}"
             shift 2
             ;;
         --log)
@@ -233,9 +383,39 @@ fi
 SRC="${POSITIONAL[0]}"
 DST="${POSITIONAL[1]}"
 
-# ── Flag conflict check ───────────────────────────────────────────
+# ── Compile extension lists ───────────────────────────────────────
+normalize_ext_list "$EXT" "--ext"
+EXT_LIST="$NORMALIZED_EXT_LIST"
+
+if [[ "$ROOT_EXT_SET" == true ]]; then
+    normalize_ext_list "$ROOT_EXT" "--root-ext"
+    ROOT_EXT_LIST="$NORMALIZED_EXT_LIST"
+else
+    ROOT_EXT_LIST="$EXT_LIST"
+fi
+
+build_ext_predicate EXT_PRED "$EXT_LIST"
+build_ext_predicate ROOT_EXT_PRED "$ROOT_EXT_LIST"
+EXT_DISPLAY="$(ext_display "$EXT_LIST")"
+ROOT_EXT_DISPLAY="$(ext_display "$ROOT_EXT_LIST")"
+
+# ── Validate the performer pattern ────────────────────────────────
+# Bash returns 2 from [[ =~ ]] when the pattern fails to compile.
+pattern_rc=0
+[[ "x" =~ $PERFORMER_PATTERN ]] || pattern_rc=$?
+if [[ "$pattern_rc" -eq 2 ]]; then
+    echo "ERROR: --performer-pattern is not a valid POSIX extended regular expression:"
+    echo "       $PERFORMER_PATTERN"
+    exit 1
+fi
+
+# ── Flag conflict checks ──────────────────────────────────────────
 if [[ "$TRANSFER_MODE" == "copy" && "$DELETE_POLICY_SET" == true ]]; then
     echo "WARNING: --delete-dir is ignored in copy mode (source directories are always preserved)."
+fi
+
+if [[ "$ROOT_EXT_SET" == true && "$ROOT_FILES" != "group" ]]; then
+    echo "WARNING: --root-ext is ignored unless --root-files group is set."
 fi
 
 # ── Ensure log directory exists ────────────────────────────────────
@@ -288,12 +468,17 @@ fi
 # ── Banner ─────────────────────────────────────────────────────────
 echo "Source:        $SRC"
 echo "Destination:   $DST"
-echo "Extension:     .$EXT"
+echo "Extensions:    $EXT_DISPLAY"
 echo "Mode:          $TRANSFER_MODE"
 if [[ "$TRANSFER_MODE" == "move" ]]; then
     echo "Delete policy: $DELETE_POLICY"
 else
     echo "Delete policy: (ignored — copy mode)"
+fi
+echo "Root files:    $ROOT_FILES"
+if [[ "$ROOT_FILES" == "group" ]]; then
+    echo "Root ext:      $ROOT_EXT_DISPLAY"
+    echo "Performer re:  $PERFORMER_PATTERN"
 fi
 echo "Dry run:       $DRY_RUN"
 echo "Verbose:       $VERBOSE"
@@ -301,7 +486,7 @@ echo "Log file:      $LOG_FILE"
 echo "────────────────────────────────────────────────"
 
 log INFO session "===== sync-ext session started ====="
-log INFO session "src=$SRC dst=$DST ext=$EXT mode=$TRANSFER_MODE delete_policy=$DELETE_POLICY dry_run=$DRY_RUN verbose=$VERBOSE"
+log INFO session "src=$SRC dst=$DST ext=$EXT_LIST mode=$TRANSFER_MODE delete_policy=$DELETE_POLICY root_files=$ROOT_FILES root_ext=$ROOT_EXT_LIST dry_run=$DRY_RUN verbose=$VERBOSE"
 
 # ── rsync log format ──────────────────────────────────────────────
 # Written to a per-directory temp file, then appended to the main log
@@ -310,9 +495,23 @@ log INFO session "src=$SRC dst=$DST ext=$EXT mode=$TRANSFER_MODE delete_policy=$
 #   %f  filename         %l  file length (bytes)
 RSYNC_LOG_FORMAT="%t\tINFO\t[transfer]\top=%o file=%f size=%l"
 
-# ── Temp file for rsync per-file log entries ───────────────────────
+# ── Temp files ─────────────────────────────────────────────────────
+# Declared up front so the single cleanup trap can remove whichever exist.
+RSYNC_TMP_LOG=""
+ROOT_LIST=""
+MANIFEST=""
+MANIFEST_TMP=""
+PERFORMER_LIST=""
+DST_DIRS_CACHE=""
+CLAIMED_NAMES=""
+
+cleanup() {
+    rm -f "$RSYNC_TMP_LOG" "$ROOT_LIST" "$MANIFEST" "$MANIFEST_TMP" \
+          "$PERFORMER_LIST" "$DST_DIRS_CACHE" "$CLAIMED_NAMES" 2>/dev/null || true
+}
+trap cleanup EXIT
+
 RSYNC_TMP_LOG="$(mktemp "${TMPDIR:-/tmp}/sync-ext-rsync.XXXXXX")"
-trap 'rm -f "$RSYNC_TMP_LOG"' EXIT
 
 # ── Helper: flush rsync's temp log into the main log ───────────────
 # Appends to the main log file.  If verbose, also prints to stdout.
@@ -368,13 +567,13 @@ should_delete() {
             ;;
         ext)
             # Quick existence check for top-level extension files only
-            if find "$dir" -maxdepth 1 -name "*.${EXT}" -type f -print -quit 2>/dev/null | grep -q .; then
+            if find "$dir" -maxdepth 1 -type f "${EXT_PRED[@]}" -print -quit 2>/dev/null | grep -q .; then
                 local count
-                count=$(find "$dir" -maxdepth 1 -name "*.${EXT}" -type f | wc -l | tr -d ' ')
-                DELETE_REASON="$count .$EXT file(s) still present (policy: ext)"
+                count=$(find "$dir" -maxdepth 1 -type f "${EXT_PRED[@]}" | wc -l | tr -d ' ')
+                DELETE_REASON="$count $EXT_DISPLAY file(s) still present (policy: ext)"
                 return 1
             else
-                DELETE_REASON="no top-level .$EXT files remain"
+                DELETE_REASON="no top-level $EXT_DISPLAY files remain"
                 return 0
             fi
             ;;
@@ -383,7 +582,7 @@ should_delete() {
 
 # ── Helper: predict deletion after a simulated sync (dry-run only) ──
 # In move mode, rsync --remove-source-files would remove all transferred files.
-# Since rsync syncs the entire directory (not just .<EXT> files), we simulate
+# Since rsync syncs the entire directory (not just target files), we simulate
 # the post-transfer state by assuming all current files would be gone.
 # Sets DELETE_REASON as a side-effect for logging.
 would_delete_after_sync() {
@@ -407,29 +606,60 @@ would_delete_after_sync() {
             return 0
             ;;
         ext)
-            # In move mode, rsync transfers all files — including all .<EXT> files.
-            # After transfer, no top-level .<EXT> files would remain.
-            DELETE_REASON="no top-level .$EXT files would remain after sync"
+            # In move mode, rsync transfers all files — including all target files.
+            # After transfer, no top-level target files would remain.
+            DELETE_REASON="no top-level $EXT_DISPLAY files would remain after sync"
             return 0
             ;;
     esac
 }
 
 # ── Helper: check if a directory has qualifying files ──────────────
-# Returns 0 (true) if at least one top-level .<EXT> file exists.
+# Returns 0 (true) if at least one top-level target-extension file exists.
 # Sets EXT_COUNT as a side-effect for display purposes.
 EXT_COUNT=0
 
 has_qualifying_files() {
     local dir="$1"
     # Quick boolean check first
-    if ! find "$dir" -maxdepth 1 -name "*.${EXT}" -type f -print -quit 2>/dev/null | grep -q .; then
+    if ! find "$dir" -maxdepth 1 -type f "${EXT_PRED[@]}" -print -quit 2>/dev/null | grep -q .; then
         EXT_COUNT=0
         return 1
     fi
     # Only count when we know there's at least one match (for display)
-    EXT_COUNT=$(find "$dir" -maxdepth 1 -name "*.${EXT}" -type f | wc -l | tr -d ' ')
+    EXT_COUNT=$(find "$dir" -maxdepth 1 -type f "${EXT_PRED[@]}" | wc -l | tr -d ' ')
     return 0
+}
+
+# ── Helper: parse the performer name out of a filename ─────────────
+# Sets PERFORMER as a side-effect.  Returns 0 on a match, 1 otherwise.
+#
+# Implementation notes (bash 3.2 target):
+#   - PERFORMER_PATTERN must be an UNQUOTED variable in [[ =~ ]].  Quoting it
+#     makes bash 3.2 treat the pattern as a literal string.
+#   - {8} interval quantifiers are supported by bash 3.2's ERE engine.
+#   - The match runs against the FULL filename, extension included.  The default
+#     pattern is unanchored on the right, so a trailing " (1).mp4" duplicate
+#     suffix is absorbed harmlessly.
+#   - POSIX leftmost-longest semantics make (.+) select the LAST valid timestamp
+#     anchor in the name.  That is why seabird_1974_26092024_1914_male_site.mp4
+#     yields "seabird_1974" rather than "seabird" — the 1974 is not mistaken for
+#     a timestamp field, because the overall match is longest when group 1 is.
+PERFORMER=""
+
+parse_performer() {
+    local filename="$1"
+    PERFORMER=""
+    if [[ "$filename" =~ $PERFORMER_PATTERN ]]; then
+        PERFORMER="${BASH_REMATCH[1]}"
+        [[ -n "$PERFORMER" ]] && return 0
+    fi
+    return 1
+}
+
+# ── Helper: byte size of a file (BSD stat), or -1 if unreadable ────
+file_size() {
+    stat -f %z "$1" 2>/dev/null || echo -1
 }
 
 # ── Process each subdirectory ──────────────────────────────────────
@@ -446,30 +676,30 @@ for dir in "$SRC"/*/; do
     # If no target-extension files, just evaluate deletion policy
     if ! has_qualifying_files "$dir"; then
         if should_delete "$dir"; then
-            echo "[DEL]   $name — no .$EXT files, deleting source"
-            log INFO delete "dir=$dir reason=\"no .$EXT files; $DELETE_REASON\" action=deleted"
+            echo "[DEL]   $name — no $EXT_DISPLAY files, deleting source"
+            log INFO delete "dir=$dir reason=\"no $EXT_DISPLAY files; $DELETE_REASON\" action=deleted"
             if [[ "$DRY_RUN" == false ]]; then
                 rm -rf "$dir"
             fi
-            ((deleted++))
+            deleted=$((deleted + 1))
         else
-            echo "[SKIP]  $name — no .$EXT files, kept"
-            log INFO skip "dir=$dir reason=\"no .$EXT files; $DELETE_REASON\" action=kept"
-            ((skipped++))
+            echo "[SKIP]  $name — no $EXT_DISPLAY files, kept"
+            log INFO skip "dir=$dir reason=\"no $EXT_DISPLAY files; $DELETE_REASON\" action=kept"
+            skipped=$((skipped + 1))
         fi
         continue
     fi
 
     # Sync entire subdirectory in one rsync pass
-    echo "[SYNC]  $name — $EXT_COUNT .$EXT file(s)"
-    ((synced++))
+    echo "[SYNC]  $name — $EXT_COUNT $EXT_DISPLAY file(s)"
+    synced=$((synced + 1))
 
     if [[ "$DRY_RUN" == true ]]; then
-        log INFO sync "begin dir=$name file_count=$EXT_COUNT ext=.$EXT mode=$TRANSFER_MODE"
+        log INFO sync "begin dir=$name file_count=$EXT_COUNT ext=$EXT_DISPLAY mode=$TRANSFER_MODE"
         : > "$RSYNC_TMP_LOG"
         rsync "${RSYNC_FLAGS[@]}" --dry-run \
             --log-file="$RSYNC_TMP_LOG" --log-file-format="$RSYNC_LOG_FORMAT" \
-            "$dir" "$DST/$name/"
+            "$dir" "$DST/$name/" </dev/null
         flush_rsync_log
         log INFO sync "end dir=$name (dry-run)"
 
@@ -487,7 +717,7 @@ for dir in "$SRC"/*/; do
         mkdir -p "$DST/$name"
 
         t_start="$(timer_now)"
-        log INFO sync "begin dir=$name file_count=$EXT_COUNT ext=.$EXT mode=$TRANSFER_MODE"
+        log INFO sync "begin dir=$name file_count=$EXT_COUNT ext=$EXT_DISPLAY mode=$TRANSFER_MODE"
 
         # Single-pass rsync: per-file entries go to a temp file, then get
         # flushed to the main log (and stdout if verbose).
@@ -496,7 +726,7 @@ for dir in "$SRC"/*/; do
         rsync_rc=0
         rsync "${RSYNC_FLAGS[@]}" \
             --log-file="$RSYNC_TMP_LOG" --log-file-format="$RSYNC_LOG_FORMAT" \
-            "$dir" "$DST/$name/" || rsync_rc=$?
+            "$dir" "$DST/$name/" </dev/null || rsync_rc=$?
 
         flush_rsync_log
         secs="$(elapsed_since "$t_start")"
@@ -509,7 +739,7 @@ for dir in "$SRC"/*/; do
                 rm -rf "$dir"
                 echo "        ✓ Deleted source: $name (${secs}s)"
                 log INFO delete "dir=$dir reason=\"$DELETE_REASON\" action=deleted"
-                ((deleted++))
+                deleted=$((deleted + 1))
             else
                 echo "        ✓ Synced, source kept (${secs}s)"
                 log INFO kept "dir=$dir reason=\"$DELETE_REASON\" action=kept"
@@ -518,14 +748,284 @@ for dir in "$SRC"/*/; do
             log ERROR sync "end dir=$name duration=${secs}s status=FAILED (rsync exit $rsync_rc)"
             echo "        ✗ rsync FAILED for $name (exit $rsync_rc, ${secs}s) — source preserved"
             log WARN delete "dir=$dir action=skipped reason=\"rsync failed — refusing to delete\""
-            ((failed++))
+            failed=$((failed + 1))
         fi
     fi
 done
 
+# ── Group loose files in the source root ───────────────────────────
+# Runs after the subdirectory pass so that folders just created by that pass
+# are visible to the case-insensitive folder-reuse lookup below.
+# This pass never deletes any directory, including the source root.
+root_groups=0
+root_synced=0
+root_dupes=0
+root_unparsed=0
+root_renamed=0
+root_renamed_blocked=0
+root_failed=0
+
+# Matches a "<base> (N).<ext>" duplicate-download suffix.
+DUP_SUFFIX_RE='^(.*) \(([0-9]+)\)\.([^.]+)$'
+
+if [[ "$ROOT_FILES" == "group" ]]; then
+    echo "────────────────────────────────────────────────"
+    echo "Root files: grouping $ROOT_EXT_DISPLAY by performer"
+
+    ROOT_LIST="$(mktemp "${TMPDIR:-/tmp}/sync-ext-rootlist.XXXXXX")"
+    MANIFEST="$(mktemp "${TMPDIR:-/tmp}/sync-ext-manifest.XXXXXX")"
+    MANIFEST_TMP="$(mktemp "${TMPDIR:-/tmp}/sync-ext-manifest2.XXXXXX")"
+    PERFORMER_LIST="$(mktemp "${TMPDIR:-/tmp}/sync-ext-performers.XXXXXX")"
+    DST_DIRS_CACHE="$(mktemp "${TMPDIR:-/tmp}/sync-ext-dstdirs.XXXXXX")"
+    CLAIMED_NAMES="$(mktemp "${TMPDIR:-/tmp}/sync-ext-claimed.XXXXXX")"
+
+    # Snapshot existing destination folders.  Taken here — not at script start —
+    # so it includes anything the subdirectory pass just created.
+    find "$DST" -maxdepth 1 -mindepth 1 -type d -exec basename {} \; \
+        > "$DST_DIRS_CACHE" 2>/dev/null || true
+
+    # Echoes the folder name to use for a performer: an existing folder matching
+    # case-insensitively, otherwise the performer name verbatim.
+    # Existing folders are reused as-is; they are never renamed.
+    resolve_dst_folder() {
+        local want_lc existing existing_lc
+        want_lc="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+        while IFS= read -r existing; do
+            [[ -n "$existing" ]] || continue
+            existing_lc="$(printf '%s' "$existing" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$existing_lc" == "$want_lc" ]]; then
+                printf '%s\n' "$existing"
+                return 0
+            fi
+        done < "$DST_DIRS_CACHE"
+        printf '%s\n' "$1"
+    }
+
+    # ── Phase A: parse every loose root file into the manifest ─────
+    # Hidden files are excluded, mirroring the "hidden subdirectories are
+    # skipped" rule applied to the subdirectory pass.
+    find "$SRC" -maxdepth 1 -type f "${ROOT_EXT_PRED[@]}" ! -name '.*' \
+        | LC_ALL=C sort > "$ROOT_LIST"
+
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        fname="$(basename "$path")"
+        if parse_performer "$fname"; then
+            printf '%s\t%s\t%s\n' "$PERFORMER" "$fname" "$fname" >> "$MANIFEST"
+        else
+            echo "[SKIP]  $fname — no performer match, left in place"
+            log INFO root-skip "file=$fname reason=\"performer pattern did not match\" action=kept"
+            root_unparsed=$((root_unparsed + 1))
+        fi
+    done < "$ROOT_LIST"
+
+    # ── Phase B: resolve "<base> (N).<ext>" duplicate suffixes ─────
+    # A "(N)" file is a duplicate download.  Three outcomes:
+    #   same-size twin in source or destination -> drop it, leave it in place
+    #   no twin anywhere                        -> sync it with " (N)" stripped
+    #   twin exists but differs in size         -> sync verbatim, never overwrite
+    if [[ -s "$MANIFEST" ]]; then
+        LC_ALL=C sort -o "$MANIFEST" "$MANIFEST"
+        : > "$MANIFEST_TMP"
+
+        while IFS=$'\t' read -r performer fname target; do
+            [[ -n "$performer" ]] || continue
+
+            if [[ "$fname" =~ $DUP_SUFFIX_RE ]]; then
+                dup_base="${BASH_REMATCH[1]}"
+                dup_ext="${BASH_REMATCH[3]}"
+                clean="${dup_base}.${dup_ext}"
+                folder="$(resolve_dst_folder "$performer")"
+
+                twin_path=""
+                twin_loc=""
+                if [[ -f "$SRC/$clean" ]]; then
+                    twin_path="$SRC/$clean"
+                    twin_loc="source"
+                elif [[ -f "$DST/$folder/$clean" ]]; then
+                    twin_path="$DST/$folder/$clean"
+                    twin_loc="dest"
+                fi
+
+                if [[ -n "$twin_path" ]]; then
+                    size_a="$(file_size "$SRC/$fname")"
+                    size_b="$(file_size "$twin_path")"
+                    if [[ "$size_a" == "$size_b" ]]; then
+                        echo "[DUP]   $fname — identical twin in $twin_loc, left in place"
+                        log WARN root-dup "file=$fname twin=$clean location=$twin_loc size=$size_a action=kept"
+                        root_dupes=$((root_dupes + 1))
+                        continue
+                    fi
+                    echo "[DUP?]  $fname — twin in $twin_loc differs in size, syncing name as-is"
+                    log WARN root-rename "file=$fname target=$clean reason=\"twin exists with different size ($size_a vs $size_b)\" action=synced_verbatim"
+                    root_renamed_blocked=$((root_renamed_blocked + 1))
+                else
+                    # No twin on disk — but another "(N)" file in this same run may
+                    # already have claimed the clean name.  Renaming both would
+                    # silently overwrite the first.
+                    claim="$folder"$'\t'"$clean"
+                    if grep -qxF "$claim" "$CLAIMED_NAMES" 2>/dev/null; then
+                        echo "[DUP?]  $fname — target $clean already claimed this run, syncing name as-is"
+                        log WARN root-rename "file=$fname target=$clean reason=\"target name already claimed in this run\" action=synced_verbatim"
+                        root_renamed_blocked=$((root_renamed_blocked + 1))
+                    else
+                        printf '%s\n' "$claim" >> "$CLAIMED_NAMES"
+                        target="$clean"
+                        echo "[REN]   $fname → $clean"
+                        log WARN root-rename "file=$fname renamed_to=$clean reason=\"orphan (N) suffix, no twin found\" action=renamed"
+                        root_renamed=$((root_renamed + 1))
+                    fi
+                fi
+            fi
+
+            printf '%s\t%s\t%s\n' "$performer" "$fname" "$target" >> "$MANIFEST_TMP"
+        done < "$MANIFEST"
+
+        cp "$MANIFEST_TMP" "$MANIFEST"
+    fi
+
+    # ── Phase C: sync one group per performer ──────────────────────
+    if [[ -s "$MANIFEST" ]]; then
+        awk -F'\t' '{print $1}' "$MANIFEST" | uniq > "$PERFORMER_LIST"
+
+        # Read from a file, never a pipe: a piped `while` runs in a subshell
+        # and every counter increment below would be silently discarded.
+        while IFS= read -r performer; do
+            [[ -n "$performer" ]] || continue
+
+            folder="$(resolve_dst_folder "$performer")"
+
+            folder_existed=false
+            if [[ -d "$DST/$folder" ]] || grep -qxF "$folder" "$DST_DIRS_CACHE" 2>/dev/null; then
+                folder_existed=true
+            fi
+
+            # Split the group into bulk transfers and individual renames.
+            bulk=()
+            ren_src=()
+            ren_dst=()
+            while IFS=$'\t' read -r p f t; do
+                [[ -n "$p" ]] || continue
+                if [[ "$f" == "$t" ]]; then
+                    bulk+=( "$SRC/$f" )
+                else
+                    ren_src+=( "$f" )
+                    ren_dst+=( "$t" )
+                fi
+            done < <(awk -F'\t' -v p="$performer" '$1 == p' "$MANIFEST")
+
+            n=$(( ${#bulk[@]} + ${#ren_src[@]} ))
+            echo "[GROUP] $folder — $n file(s)"
+            root_groups=$((root_groups + 1))
+
+            if [[ "$DRY_RUN" == true ]]; then
+                log INFO root-sync "begin performer=$performer folder=$folder file_count=$n mode=$TRANSFER_MODE"
+                : > "$RSYNC_TMP_LOG"
+
+                # Guard every array expansion: "${arr[@]}" on an empty array is
+                # an unbound-variable error under `set -u` in bash 3.2.
+                if [[ ${#bulk[@]} -gt 0 ]]; then
+                    rsync "${RSYNC_FLAGS[@]}" --dry-run \
+                        --log-file="$RSYNC_TMP_LOG" --log-file-format="$RSYNC_LOG_FORMAT" \
+                        "${bulk[@]}" "$DST/$folder/" </dev/null
+                fi
+                flush_rsync_log
+
+                # Renames are reported rather than simulated: rsync's
+                # file-to-file form fails with exit 3 when the destination
+                # directory does not exist yet, even under --dry-run.
+                i=0
+                while [[ $i -lt ${#ren_src[@]} ]]; do
+                    log INFO transfer "op=send-rename file=${ren_src[$i]} as=${ren_dst[$i]} (dry-run)"
+                    i=$((i + 1))
+                done
+
+                root_synced=$((root_synced + n))
+
+                if [[ "$folder_existed" == true ]]; then
+                    echo "        → Would use existing folder: $folder"
+                else
+                    echo "        → Would create folder: $folder"
+                    printf '%s\n' "$folder" >> "$DST_DIRS_CACHE"
+                fi
+                log INFO root-sync "end performer=$performer (dry-run)"
+            else
+                # Capture the failure rather than letting `set -e` abort the run
+                # with no summary and no log entry — an unwritable destination
+                # must be reported, not fatal.
+                mkdir_rc=0
+                mkdir -p "$DST/$folder" 2>/dev/null || mkdir_rc=$?
+                if [[ "$mkdir_rc" -ne 0 ]]; then
+                    echo "        ✗ Could not create folder: $folder (mkdir exit $mkdir_rc) — source preserved"
+                    log ERROR root-sync "performer=$performer folder=$folder action=skipped reason=\"mkdir failed (exit $mkdir_rc)\""
+                    root_failed=$((root_failed + n))
+                    continue
+                fi
+                if [[ "$folder_existed" == false ]]; then
+                    printf '%s\n' "$folder" >> "$DST_DIRS_CACHE"
+                fi
+
+                t_start="$(timer_now)"
+                log INFO root-sync "begin performer=$performer folder=$folder file_count=$n mode=$TRANSFER_MODE"
+
+                : > "$RSYNC_TMP_LOG"
+                rsync_rc=0
+
+                if [[ ${#bulk[@]} -gt 0 ]]; then
+                    rsync "${RSYNC_FLAGS[@]}" \
+                        --log-file="$RSYNC_TMP_LOG" --log-file-format="$RSYNC_LOG_FORMAT" \
+                        "${bulk[@]}" "$DST/$folder/" </dev/null || rsync_rc=$?
+                fi
+
+                i=0
+                while [[ $i -lt ${#ren_src[@]} ]]; do
+                    one_rc=0
+                    rsync "${RSYNC_FLAGS[@]}" \
+                        --log-file="$RSYNC_TMP_LOG" --log-file-format="$RSYNC_LOG_FORMAT" \
+                        "$SRC/${ren_src[$i]}" "$DST/$folder/${ren_dst[$i]}" </dev/null || one_rc=$?
+                    if [[ "$one_rc" -ne 0 ]]; then
+                        rsync_rc="$one_rc"
+                    fi
+                    i=$((i + 1))
+                done
+
+                flush_rsync_log
+                secs="$(elapsed_since "$t_start")"
+
+                if [[ "$rsync_rc" -eq 0 ]]; then
+                    if [[ "$folder_existed" == true ]]; then
+                        echo "        ✓ Synced into existing folder: $folder (${secs}s)"
+                    else
+                        echo "        ✓ Synced into new folder: $folder (${secs}s)"
+                    fi
+                    log INFO root-sync "end performer=$performer folder=$folder duration=${secs}s status=success"
+                    root_synced=$((root_synced + n))
+                else
+                    echo "        ✗ rsync FAILED for $folder (exit $rsync_rc, ${secs}s) — source preserved"
+                    log ERROR root-sync "end performer=$performer folder=$folder duration=${secs}s status=FAILED (rsync exit $rsync_rc)"
+                    root_failed=$((root_failed + n))
+                fi
+            fi
+        done < "$PERFORMER_LIST"
+    fi
+fi
+
 # ── Summary ────────────────────────────────────────────────────────
 echo "────────────────────────────────────────────────"
-echo "Synced: $synced   Deleted: $deleted   Skipped: $skipped   Failed: $failed"
+printf '%-16s %8s %9s %9s %9s\n' "Pass" "Synced" "Deleted" "Skipped" "Failed"
+printf '%-16s %8s %9s %9s %9s\n' "Subdirectories" "$synced" "$deleted" "$skipped" "$failed"
+
+if [[ "$ROOT_FILES" == "group" ]]; then
+    # ASCII "-" for the not-applicable cell: printf pads by bytes, so a
+    # multibyte character such as an em dash would misalign the column.
+    root_skipped=$((root_dupes + root_unparsed))
+    printf '%-16s %8s %9s %9s %9s\n' "Root files" "$root_synced" "-" "$root_skipped" "$root_failed"
+    echo ""
+    echo "Root file detail:  $root_groups group(s)   $root_renamed renamed   $root_dupes duplicate(s)   $root_unparsed unparsed"
+    if [[ "$root_renamed_blocked" -gt 0 ]]; then
+        echo "                   $root_renamed_blocked rename(s) blocked — synced verbatim, see log"
+    fi
+fi
 
 if [[ "$DRY_RUN" == true ]]; then
     echo ""
@@ -533,4 +1033,4 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "   Remove --dry-run to perform the actual transfer."
 fi
 
-log INFO session "===== sync-ext session finished ===== synced=$synced deleted=$deleted skipped=$skipped failed=$failed"
+log INFO session "===== sync-ext session finished ===== synced=$synced deleted=$deleted skipped=$skipped failed=$failed root_groups=$root_groups root_synced=$root_synced root_dupes=$root_dupes root_unparsed=$root_unparsed root_renamed=$root_renamed root_renamed_blocked=$root_renamed_blocked root_failed=$root_failed"
